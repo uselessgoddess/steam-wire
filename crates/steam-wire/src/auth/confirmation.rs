@@ -148,8 +148,10 @@ pub trait AuthConfirmationHandler: Sized {
     ///
     /// If the confirmation handler does not support any of the allowed confirmations it returns `None`.
     /// If no confirmation handler supports the allowed confirmations the login will fail.
+    /// The handler is taken by `&mut self` so that it can be re-invoked: a
+    /// rejected guard code re-prompts on the same handler.
     fn handle_confirmation(
-        self,
+        &mut self,
         allowed_confirmations: &[ConfirmationMethod],
     ) -> impl std::future::Future<Output = Option<ConfirmationAction>> + Send;
 
@@ -205,7 +207,7 @@ where
     Write: AsyncWrite + Unpin + Send + Sync,
 {
     async fn handle_confirmation(
-        mut self,
+        &mut self,
         allowed_confirmations: &[ConfirmationMethod],
     ) -> Option<ConfirmationAction> {
         for method in allowed_confirmations {
@@ -254,7 +256,7 @@ impl SharedSecretAuthConfirmationHandler {
 
 impl AuthConfirmationHandler for SharedSecretAuthConfirmationHandler {
     async fn handle_confirmation(
-        self,
+        &mut self,
         allowed_confirmations: &[ConfirmationMethod],
     ) -> Option<ConfirmationAction> {
         for method in allowed_confirmations {
@@ -274,7 +276,7 @@ pub struct DeviceConfirmationHandler;
 
 impl AuthConfirmationHandler for DeviceConfirmationHandler {
     async fn handle_confirmation(
-        self,
+        &mut self,
         allowed_confirmations: &[ConfirmationMethod],
     ) -> Option<ConfirmationAction> {
         for method in allowed_confirmations {
@@ -307,7 +309,7 @@ where
     Right: AuthConfirmationHandler + Send + Sync,
 {
     async fn handle_confirmation(
-        self,
+        &mut self,
         allowed_confirmations: &[ConfirmationMethod],
     ) -> Option<ConfirmationAction> {
         match select(
@@ -325,5 +327,50 @@ where
                 _ => right_result,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device_code_method() -> ConfirmationMethod {
+        ConfirmationMethod::from(CAuthenticationAllowedConfirmation {
+            confirmation_type: Some(
+                EAuthSessionGuardType::KEAuthSessionGuardTypeDeviceCode as i32,
+            ),
+            associated_message: None,
+        })
+    }
+
+    fn submitted_code(action: Option<ConfirmationAction>) -> Option<String> {
+        match action {
+            Some(ConfirmationAction::GuardToken(token, _)) => Some(token.0),
+            _ => None,
+        }
+    }
+
+    /// A rejected guard code re-prompts on the *same* handler, so the handler must survive being
+    /// invoked more than once and must read a fresh code each time.
+    #[tokio::test]
+    async fn handler_can_be_re_prompted() {
+        let input: &[u8] = b"11111\n22222\n";
+        let mut handler = UserProvidedAuthConfirmationHandler::new(input, Vec::new());
+        let methods = [device_code_method()];
+
+        let first = handler.handle_confirmation(&methods).await;
+        assert_eq!(submitted_code(first).as_deref(), Some("11111"));
+
+        let second = handler.handle_confirmation(&methods).await;
+        assert_eq!(submitted_code(second).as_deref(), Some("22222"));
+    }
+
+    #[tokio::test]
+    async fn empty_code_aborts() {
+        let input: &[u8] = b"\n";
+        let mut handler = UserProvidedAuthConfirmationHandler::new(input, Vec::new());
+
+        let action = handler.handle_confirmation(&[device_code_method()]).await;
+        assert!(matches!(action, Some(ConfirmationAction::Abort)));
     }
 }

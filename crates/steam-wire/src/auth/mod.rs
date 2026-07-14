@@ -1,6 +1,7 @@
 mod confirmation;
 mod guard_data;
 
+use std::pin::pin;
 use std::time::Duration;
 
 use base64::Engine;
@@ -8,6 +9,7 @@ use base64::prelude::BASE64_STANDARD;
 pub use confirmation::*;
 pub use guard_data::*;
 use bytes::Bytes;
+use futures_util::future::{Either, select};
 use rsa::{BoxedUint, RsaPublicKey};
 use steam_wire_crypto::encrypt_with_key_pkcs1;
 use steam_wire_proto_steam::{
@@ -19,7 +21,7 @@ use steam_wire_proto_steam::{
     EAuthTokenPlatformType, ESessionPersistence,
 };
 use thiserror::Error;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tracing::{debug, info, instrument};
 
 use crate::connection::raw::RawConnection;
@@ -86,7 +88,6 @@ impl StartedAuth {
         self.raw_confirmations().iter().cloned().map(ConfirmationMethod::from).collect()
     }
 
-    #[allow(dead_code)]
     pub fn action_required(&self) -> bool {
         self.raw_confirmations().iter().any(|method| {
             method.confirmation_type.unwrap_or_default()
@@ -152,6 +153,15 @@ impl StartedAuth {
 #[derive(Debug)]
 pub struct SteamGuardToken(String);
 
+impl SteamGuardToken {
+    /// Construct a guard token from a raw one-time code (an email or device code).
+    ///
+    /// This lets a custom confirmation handler construct tokens without access to the tuple field.
+    pub fn new(code: impl Into<String>) -> Self {
+        Self(code.into())
+    }
+}
+
 pub(crate) struct PendingAuth {
     client_id: u64,
     request_id: Vec<u8>,
@@ -178,6 +188,15 @@ impl PendingAuth {
                     new_guard_data: response.new_guard_data,
                 });
             }
+            // Pace this loop at the poll interval. `poll_until_info` returns as soon as *any*
+            // status field is populated — including `had_remote_interaction`, which is sticky
+            // once the user has acted (e.g. submitted a Steam Guard code). When the session is
+            // not yet approved (a pending confirmation, or a rejected guard code), the access
+            // token never arrives, so without this sleep the loop would re-issue
+            // `PollAuthSessionStatus` at the network round-trip rate rather than the interval
+            // Steam asks for, risking auth rate-limiting. A successful login returns the token
+            // on the first poll and never reaches here.
+            sleep(Duration::from_secs_f32(self.interval)).await;
         }
     }
 }
@@ -227,6 +246,59 @@ async fn poll_until_info(
         }
 
         sleep(interval).await;
+    }
+}
+
+/// How long to wait for tokens after submitting a guard code before treating the attempt as
+/// rejected and re-prompting.
+///
+/// A correct code makes the next poll return tokens (well within one poll interval); a wrong code
+/// is accepted by the submit RPC but never yields tokens, so it manifests only as the absence of a
+/// response. Bounding the wait turns that silence into a retry signal, while staying generous
+/// enough that a correct code on a slow link is never misread as a rejection.
+const RETRY_POLL_TIMEOUT_SECS: u64 = 30;
+
+/// Run one confirmation attempt.
+///
+/// Returns `None` when the attempt should be retried (a guard code was submitted but no tokens
+/// arrived in time, i.e. Steam silently rejected it), and `Some(result)` when the login resolved
+/// one way or the other.
+pub(crate) async fn perform_confirmation<C: AuthConfirmationHandler>(
+    raw: &RawConnection,
+    confirmation_handler: &mut C,
+    begin: &StartedAuth,
+    allowed_confirmations: &[ConfirmationMethod],
+) -> Option<Result<Tokens, ConnectionError>> {
+    let pending = begin.poll();
+    match select(
+        pin!(confirmation_handler.handle_confirmation(allowed_confirmations)),
+        pin!(pending.wait_for_tokens(raw)),
+    )
+    .await
+    {
+        Either::Left((confirmation_action, tokens_fut)) => {
+            let Some(confirmation_action) = confirmation_action else {
+                if begin.action_required() {
+                    return Some(Err(ConnectionError::UnsupportedConfirmationAction(
+                        allowed_confirmations.into(),
+                    )));
+                }
+                return Some(tokens_fut.await.map_err(ConnectionError::from));
+            };
+            let retry_on_timeout = matches!(confirmation_action, ConfirmationAction::GuardToken(..));
+            if let Err(e) = begin.submit_confirmation(raw, confirmation_action).await {
+                return Some(Err(e.into()));
+            }
+            if retry_on_timeout {
+                match timeout(Duration::from_secs(RETRY_POLL_TIMEOUT_SECS), tokens_fut).await {
+                    Ok(tokens) => Some(tokens.map_err(ConnectionError::from)),
+                    Err(_) => None,
+                }
+            } else {
+                Some(tokens_fut.await.map_err(ConnectionError::from))
+            }
+        }
+        Either::Right((tokens, _)) => Some(tokens.map_err(ConnectionError::from)),
     }
 }
 
