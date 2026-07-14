@@ -16,14 +16,17 @@ archaeology. It is the answer to issue #5.
   That touches almost every type upstream uses, so upstream commits can no
   longer be `git merge`/`cherry-pick`ed — every port needs manual proto-API
   translation.
+- **Scope decision (from #5 review):** the fork **keeps prost** and **keeps the
+  web-JWT feature**; no other divergence is planned. So the fork stays, and the
+  job is to make syncing cheap — not to eliminate the fork.
 - **Recommendation:** stop treating this as "track all of upstream". Only ~4 of
-  the 30 pending upstream commits are runtime behaviour you'd actually want;
-  the rest are docs or refactors that are meaningless under the prost layout.
-  Keep the fork thin and structurally close to upstream's `src/`, isolate the
-  prost-specific glue, and — for the one feature that motivated the fork
-  (web-JWT token on login) — prefer upstreaming it so the fork can eventually
-  be retired. Use [`tools/upstream-sync.sh`](../tools/upstream-sync.sh) to see
-  what is pending, reproducibly.
+  the 30 pending upstream commits are runtime behaviour worth having; the rest
+  are docs or crate-split refactors that fight this fork's layout. Sync
+  *opportunistically* in small, reviewed batches (§5), keep the runtime crate
+  textually close to upstream's `src/` so ports stay mechanical, and record each
+  batch in `.upstream-base` + §4.
+- **Reconciled through:** `d0a5df5` — the auth robustness batch (poll pacing +
+  guard-code retry) is ported. See §4 for what remains and why.
 
 ## 1. Provenance — when and from what
 
@@ -95,20 +98,20 @@ Everything else is a faithful port of steam-vent v0.5.0.
 (2026-06-28). Regenerate this list any time with `tools/upstream-sync.sh`.
 Triaged by relevance to *this* fork:
 
-### Port candidates (runtime behaviour worth having)
+### Ported — batch 1, auth robustness (reconciled through `d0a5df5`)
 
 | Commit | Summary | Notes |
 | --- | --- | --- |
-| `1582a67` / `4270840` / `d0a5df5` (#14) | in-session Steam Guard code retry (`login_with_retry`), retry on `TwoFactorCodeMismatch` | Real UX feature. Needs proto-API translation; `TwoFactorCodeMismatch = 88` already exists in `src/eresult.rs`. |
-| `cbaec0d` | add `ClientInfo` to login | Protocol enrichment (machine name / OS etc. on logon). Small, self-contained. |
-| `a76139a` | cleanup refresh-token handling | Touches the same area as the fork's token feature — review for correctness before/instead of porting. |
-| `6f9f06c` / `be4a0f8` / `e2e2a3b` / `896287e` | `AuthConfirmationHandler` ergonomics (dyn-compatible, handler lists, `&mut T`, tuple-`or`) | Pure Rust API niceties, mostly proto-independent. Optional. |
+| `84a4d75` / `858588f` (#13) | pace the token poll loop | **Was a real bug here.** `poll_until_info` only sleeps while *no* status field is set; once `had_remote_interaction` goes sticky, `wait_for_tokens` re-looped at network round-trip rate. Ported into `wait_for_tokens`. |
+| `1582a67` / `4270840` / `d0a5df5` (#14) | in-session Steam Guard code retry, retry on `TwoFactorCodeMismatch` | Ported as `auth::perform_confirmation` + a retry loop in `login`. Required `AuthConfirmationHandler::handle_confirmation` to take `&mut self`, and adds `SteamGuardToken::new`. |
 
-### Already covered independently
+### Deferred — worth having, not yet ported
 
-| Commit | Why skip |
-| --- | --- |
-| `84a4d75` / `858588f` (#13) | poll-loop pacing — the fork already sleeps `interval` between polls in `auth/mod.rs::poll_until_info`. |
+| Commit | Summary | Why deferred |
+| --- | --- | --- |
+| `cbaec0d` | add `ClientInfo` to login | Self-contained protocol enrichment, but pulls a new dependency and restructures `login`'s signature. Port as its own batch. |
+| `a76139a` | cleanup refresh-token handling | **Collides with the fork's web-JWT `access()` path** — upstream drops the `access_token` argument from `session::login` that this fork relies on. Needs a deliberate merge, not a port. |
+| `896287e` / `6f9f06c` / `be4a0f8` / `e2e2a3b` | `AuthConfirmationHandler` ergonomics (tuple instead of `or`, dyn-compatible, `&mut T`) | Pure API niceties, and `896287e` is a **breaking** change (removes `or`). The `&mut self` half — the part the retry actually needs — is already ported. |
 
 ### Skip — architecture-specific or irrelevant to prost fork
 
@@ -122,45 +125,45 @@ Triaged by relevance to *this* fork:
 | `38244e6`, `8ab4978`, `7d1ad43`, `815905d` | clippy/mill-scale/test-infra/example cleanups. |
 | `c329d00`, `5726394`, `abb728a`, `8f0de36`, `61c0c91`, `fe7ac54`, `4edc4d7`, `b0e4010` | docs / meta / gc only. |
 
-Net: **~4 functional changes** matter (guard-code retry, `ClientInfo`,
-refresh-token cleanup, optional handler ergonomics). Chasing the other 26 is
-wasted effort.
+Net: **~4 functional changes** matter. Two are now ported; two are deferred with
+reasons above. Chasing the other 26 is wasted effort.
 
-## 5. Recommendation — how to not depend on hard manual updates
+## 5. The sync process
 
-The issue asks three things: how to pull changes, how to restructure to avoid
-manual pain, and whether a personal fork is even worth it. In priority order:
+Scope is settled: **prost stays, the web-JWT feature stays, nothing else is
+planned.** So the fork is permanent, and the goal is to make each sync a short,
+reviewed, repeatable chore instead of archaeology. (The earlier "upstream the
+feature / wrapper crate so the fork can be retired" idea is moot under that
+decision, and is dropped.)
 
-### 5.1 Right-size the goal
+### 5.1 The playbook
 
-Do **not** try to stay in lockstep with upstream. This is a personal fork whose
-only durable delta is a ~30-line web-token feature plus a proto-backend choice.
-Track upstream *opportunistically*: run `tools/upstream-sync.sh`, port only the
-handful of runtime commits that matter, and bump `reconciled_upto` in
-[`.upstream-base`](../.upstream-base). That converts "archaeology" into a short,
-reproducible checklist.
+Run this whenever you want to pull upstream work — expect batches, not a
+big-bang merge:
 
-### 5.2 Prefer upstreaming the feature over forking (best long-term)
+1. **List what's pending.** `tools/upstream-sync.sh` prints every upstream
+   commit after `reconciled_upto`, oldest first. `--stat` shows the churn.
+2. **Triage into three buckets:** *port* (runtime behaviour), *skip forever*
+   (docs, crate splits, rust-protobuf-specific), *defer* (wanted, but collides
+   with the fork's delta). Add rows to §4 as you go — the table is the log.
+3. **Port one coherent batch at a time**, stopping at a commit boundary. Pick a
+   boundary *before* upstream restructures the area (e.g. this batch stopped at
+   `d0a5df5`, just before `cbaec0d`/`a76139a` rework `login`).
+4. **Translate mechanically** using the §2 symbol map. Read upstream's *final*
+   shape of the code, but port the shape at your chosen boundary.
+5. **Verify:** `cargo build --workspace --locked --all-targets`, `cargo clippy
+   --workspace --all-targets`, `cargo test --workspace`.
+6. **Record:** bump `reconciled_upto` in [`.upstream-base`](../.upstream-base) to
+   the batch boundary and commit with the upstream hashes in the message, so
+   `git log --grep=<hash>` answers "did we ever port this?".
 
-The web-JWT feature is small and generally useful. Two lighter alternatives to a
-full hard fork:
+`reconciled_upto` means *everything up to here is ported or consciously
+skipped*. Deferred commits are tracked in §4 rather than by moving the pointer
+past them — so the pointer never lies.
 
-- **Upstream it.** A `Connection::web_access_token()` accessor + a
-  `generate_web_token()` call is a plausible upstream PR. If accepted, the fork
-  can be **retired** entirely and you depend on `steam-vent` directly.
-- **Wrapper crate, no fork.** The web token is obtainable *on top of* a normal
-  connection: after login, call the `CAuthentication_AccessTokenGenerateForApp`
-  service method on the live `Connection` and keep the JWT in your own struct —
-  no need to fork the session type at all. If upstream exposes enough of the
-  service-method surface, this feature can live in a thin downstream crate that
-  depends on unmodified `steam-vent`, eliminating the maintenance burden.
+### 5.2 Keep divergence structurally minimal
 
-Either path answers "есть ли смысл поддерживать отдельный форк" with: probably
-not, if prost is not itself a hard requirement.
-
-### 5.3 If prost *is* a requirement, minimize divergence structurally
-
-If the prost backend must stay (build without `protoc`, nicer `Option<T>` API),
+The prost backend is staying (build without `protoc`, nicer `Option<T>` API), so
 keep the fork syncable by construction:
 
 - **Isolate the two layers.** Keep the generated prost code and the
@@ -177,7 +180,22 @@ keep the fork syncable by construction:
 - **Record every sync.** Each time you reconcile, update `.upstream-base` and add
   a row to §4 so the next sync starts from a known point instead of a git blame.
 
-## 6. Tooling added by this change
+### 5.3 What would make the *next* sync cheaper
+
+Ranked by payoff per effort, if the manual translation still grates:
+
+1. **Accessor shim (highest payoff).** Most ported hunks differ only by
+   `res.client_id()` vs `res.client_id.unwrap_or(0)` and
+   `EnumOrUnknown::new(x)` vs `x as i32`. Emitting upstream-shaped accessors
+   from `steam-wire-proto-build` would make many upstream hunks apply
+   near-verbatim. This is the single biggest lever.
+2. **Keep `crates/steam-wire/src/` file-for-file with upstream's `src/`.** It
+   already is; preserving that is free and makes `git diff` against an upstream
+   checkout directly readable.
+3. **Don't chase upstream's crate splits.** They fight this fork's layout and
+   buy nothing here.
+
+## 6. Tooling
 
 - [`.upstream-base`](../.upstream-base) — machine-readable fork base +
   last-reconciled commit.

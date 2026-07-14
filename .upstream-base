@@ -16,4 +16,11 @@ fork_base=1325a4a0235a22c3604ea943b4362148afc13276
 # The most recent upstream commit whose changes have been reviewed/reconciled
 # into this fork. Bump this (and record decisions in docs/UPSTREAM.md) every
 # time you port or consciously skip a batch of upstream commits.
-reconciled_upto=1325a4a0235a22c3604ea943b4362148afc13276
+#
+# Everything up to here is ported or consciously skipped. Commits that are
+# wanted but not yet ported are tracked in docs/UPSTREAM.md §4 ("Deferred")
+# rather than by moving this pointer past them, so the pointer never overstates
+# what has been reconciled.
+#
+# d0a5df5: end of the auth robustness batch (poll pacing + guard-code retry).
+reconciled_upto=d0a5df5beb5375bc5a12de382e3144339a1ad29f
