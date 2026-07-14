@@ -1,0 +1,26 @@
+# Upstream fork base tracking.
+#
+# steam-wire is a hard fork of steam-vent. This file records the upstream commit
+# that the current tree has been reconciled against, so future syncs can list
+# exactly what changed upstream since then (see tools/upstream-sync.sh).
+#
+# Format: <field>=<value>, one per line. Comments start with '#'.
+
+# Upstream repository (Codeberg).
+upstream=https://codeberg.org/steam-vent/steam-vent.git
+
+# The upstream commit the fork was originally branched from.
+# steam-vent v0.5.0 (tag), commit 1325a4a, 2026-04-03.
+fork_base=1325a4a0235a22c3604ea943b4362148afc13276
+
+# The most recent upstream commit whose changes have been reviewed/reconciled
+# into this fork. Bump this (and record decisions in docs/UPSTREAM.md) every
+# time you port or consciously skip a batch of upstream commits.
+#
+# Everything up to here is ported or consciously skipped. Commits that are
+# wanted but not yet ported are tracked in docs/UPSTREAM.md §4 ("Deferred")
+# rather than by moving this pointer past them, so the pointer never overstates
+# what has been reconciled.
+#
+# d0a5df5: end of the auth robustness batch (poll pacing + guard-code retry).
+reconciled_upto=d0a5df5beb5375bc5a12de382e3144339a1ad29f

@@ -1,10 +1,8 @@
 use std::future::Future;
-use std::pin::pin;
 
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use bytes::BytesMut;
-use futures_util::future::{Either, select};
 use futures_util::{FutureExt, Sink, Stream};
 use serde::Deserialize;
 use steam_wire_proto_steam::EMsg;
@@ -17,13 +15,16 @@ use tracing::{debug, error};
 
 use super::raw::RawConnection;
 use super::{ReadonlyConnection, Result};
-use crate::auth::{AuthConfirmationHandler, GuardDataStore, begin_password_auth};
+use crate::auth::{
+    AuthConfirmationHandler, GuardDataStore, begin_password_auth, perform_confirmation,
+};
 use crate::message::{ServiceMethodMessage, ServiceMethodResponseMessage};
 use crate::net::{NetMessageHeader, RawNetMessage};
 use crate::service_method::ServiceMethodRequest;
 use crate::session::{anonymous, login};
 use crate::{
-    Connection, ConnectionError, ConnectionTrait, LoginError, NetMessage, NetworkError, ServerList,
+    Connection, ConnectionError, ConnectionTrait, EResult, LoginError, NetMessage, NetworkError,
+    ServerList,
 };
 
 /// JWT access token payload descriptor.
@@ -100,7 +101,7 @@ impl UnAuthenticatedConnection {
         account: &str,
         password: &str,
         mut guard_data_store: G,
-        confirmation_handler: H,
+        mut confirmation_handler: H,
     ) -> Result<Connection, ConnectionError> {
         let mut raw = self.0;
         let guard_data = guard_data_store.load(account).await.unwrap_or_else(|e| {
@@ -115,25 +116,24 @@ impl UnAuthenticatedConnection {
 
         let allowed_confirmations = begin.allowed_confirmations();
 
-        let tokens = match select(
-            pin!(confirmation_handler.handle_confirmation(&allowed_confirmations)),
-            pin!(begin.poll().wait_for_tokens(&raw)),
-        )
-        .await
-        {
-            Either::Left((confirmation_action, tokens_fut)) => {
-                if let Some(confirmation_action) = confirmation_action {
-                    begin.submit_confirmation(&raw, confirmation_action).await?;
-                    tokens_fut.await?
-                } else if begin.action_required() {
-                    return Err(ConnectionError::UnsupportedConfirmationAction(
-                        allowed_confirmations.clone(),
-                    ));
-                } else {
-                    tokens_fut.await?
-                }
+        // Retry the confirmation in-session rather than tearing down the connection: a rejected
+        // guard code shows up either as a silent timeout (`None`) or as an explicit
+        // `TwoFactorCodeMismatch`, and both re-prompt on the same handler.
+        let tokens = loop {
+            match perform_confirmation(
+                &raw,
+                &mut confirmation_handler,
+                &begin,
+                &allowed_confirmations,
+            )
+            .await
+            {
+                None
+                | Some(Err(ConnectionError::Network(NetworkError::ApiError(
+                    EResult::TwoFactorCodeMismatch,
+                )))) => continue,
+                Some(result) => break result?,
             }
-            Either::Right((tokens, _)) => tokens?,
         };
 
         if let Some(guard_data) = tokens.new_guard_data
